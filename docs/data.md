@@ -149,8 +149,9 @@ The converter casts uint8 vectors to FP32 and L2-normalizes, without subtracting
 a mean. Exact top-10 ground truth ranks only documents that satisfy the query's
 conjunction, by normalized inner product, with ascending external IDs breaking
 equal scores and `-1` padding when fewer than 10 qualify. It does not use BigANN's
-provided raw-vector neighbor tables. Predicate masks are chunked offline
-oracles; measured search builds predicates from the sparse metadata. There is
+provided raw-vector neighbor tables. The historical neighbor tables are not
+bundled, so exact ties can reorder and FP32 rounding can change membership at
+the top-10 boundary. Predicate masks are chunked offline oracles; measured search builds predicates from the sparse metadata. There is
 no materialized `pred_mt`; calibration can transpose the needed slice in memory.
 
 Allow disk space for the two finished compressed stores, raw files and
