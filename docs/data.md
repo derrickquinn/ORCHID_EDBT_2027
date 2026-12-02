@@ -125,8 +125,8 @@ After `pixi install`, run from the repository root:
 
 ```bash
 pixi run prepare-yfcc
-pixi run benchmark orchid yfcc -- --num_queries 8976
-pixi run benchmark orchid yfcc_single -- --num_queries 5181
+pixi run benchmark orchid yfcc -- --num_queries 10000
+pixi run benchmark orchid yfcc_single -- --num_queries 10000
 ```
 
 Build native FAISS before benchmarking. Preparation is CPU-only and uses the
@@ -138,12 +138,12 @@ are published by the organizers. No input or generated data is bundled here.
 To reuse an existing download, use `pixi run prepare-yfcc --raw-dir /path/to/yfcc100M`.
 
 The root `data/` directory receives `yfcc10m.zarr` and `yfcc10m_single.zarr`.
-Each store contains `train`, `test`, `pred_mask`, and `neighbors`. We preserve
-the 10M original document IDs and the first 10,000 queries, in file order.
-The single-tag workload is the 6,205 one-tag queries **within** those 10,000
-rows, in the same order used by the runtime. The first 1,024 rows of each store
-are reserved for fitting and validation, hence the two explicit query counts
-above. For graph baselines, use `--num-queries` instead of `--num_queries`.
+Each store contains `train`, `test`, `pred_mask`, and `neighbors` and preserves
+the 10M original document IDs. The conjunction workload takes the first 11,024
+queries in source order. The single-tag workload takes the first 11,024 one-tag
+queries from the full 100,000-query pool, also in source order. In each store,
+rows 0–511 are for fitting, 512–1,023 for validation, and 1,024–11,023 for the
+10,000 held-out test queries. For graph baselines, use `--num-queries 10000`.
 
 The converter casts uint8 vectors to FP32 and L2-normalizes, without subtracting
 a mean. Exact top-10 ground truth ranks only documents that satisfy the query's
@@ -155,11 +155,13 @@ the top-10 boundary. Predicate masks are chunked offline oracles; measured searc
 no materialized `pred_mt`; calibration can transpose the needed slice in memory.
 
 Allow disk space for the two finished compressed stores, raw files and
-approximately 7.7 GB of temporary normalized vectors. The dense logical masks
-are 100 GB and 62.05 GB respectively before compression; the converter never
-holds either whole mask in memory. It stages results, writes a completion
+approximately 7.7 GB of temporary normalized vectors. Each dense mask is
+110.24 GB before compression. The converter writes each mask in blocks.
+It stages results, writes a completion
 marker last, and refuses to overwrite existing stores without a matching
-marker. After an interrupted final publication, use a fresh output directory.
+marker. Use a fresh output directory after an interrupted final publication
+or when upgrading from the earlier, shorter YFCC traces. You can reuse the
+original downloads with `--raw-dir`.
 
 If using `--output-dir`, point the repository's `data` symlink or a custom
 dataset YAML to the new stores. Sparse metadata is preserved under

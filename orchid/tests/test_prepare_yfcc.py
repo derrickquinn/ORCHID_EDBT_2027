@@ -41,19 +41,23 @@ class PrepareYfccTest(unittest.TestCase):
         self.raw = self.root / "raw"
         self.raw.mkdir()
         write_vectors(self.raw / prep.BASE, [[3, 0], [4, 0], [1, 2], [0, 3], [1, 1]])
-        write_vectors(self.raw / prep.QUERY, [[3, 0], [0, 8], [0, 4], [3, 2], [1, 1]])
-        write_metadata(self.raw / prep.BASE_META, [[2], [2, 0], [0, 2], [1], []])
-        # The last single-tag row is outside the first four trace rows.
-        write_metadata(self.raw / prep.QUERY_META, [[2], [0, 2], [3, 2], [1], [0]])
+        self.query_vectors = [[3, 0], [0, 8], [0, 4], [3, 2], [1, 1], [1, 0], [2, 1]]
+        write_vectors(self.raw / prep.QUERY, self.query_vectors)
+        write_metadata(self.raw / prep.BASE_META, [[2], [2, 0], [0, 2], [1], [4]], 5)
+        # The first four single-tag queries use rows 0, 3, 4 and 5.
+        # Tag 4 is absent from the conjunction trace.
+        write_metadata(
+            self.raw / prep.QUERY_META, [[2], [0, 2], [3, 2], [1], [0], [4], [2]], 5
+        )
         self.hashes = {
             f.name: hashlib.sha256(f.read_bytes()).hexdigest()
             for f in self.raw.iterdir()
         }
-        self.recipe = {"version": 1, "source_sha256": self.hashes}
-        self.kwargs = {"docs": 5, "dim": 2, "pool": 5, "trace": 4, "single_count": 2}
+        self.recipe = {**prep.RECIPE, "source_sha256": self.hashes}
+        self.kwargs = {"docs": 5, "dim": 2, "pool": 7, "trace": 4}
         zarr.config.set({"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"})
 
-    def test_masks_neighbors_and_stable_query_subset(self):
+    def test_masks_neighbors_and_query_order_for_both_workloads(self):
         with patch.multiple(prep, SCORE_BLOCK=2, DOC_BLOCK=2, QUERY_BLOCK=2):
             prep.write_stores(self.raw, self.root, **self.kwargs)
         mixed, single = [
@@ -72,11 +76,24 @@ class PrepareYfccTest(unittest.TestCase):
             mixed["neighbors"][:, :3], [[0, 1, 2], [2, 1, -1], [-1] * 3, [3, -1, -1]]
         )
         np.testing.assert_array_equal(mixed["neighbors"][:, 3:], -np.ones((4, 7)))
-        for key in ("test", "pred_mask", "neighbors"):
-            np.testing.assert_array_equal(single[key][:], mixed[key][:][[0, 3]])
+        queries = prep.normalize(np.asarray(self.query_vectors))
+        np.testing.assert_array_equal(mixed["test"][:], queries[:4])
+        np.testing.assert_array_equal(single["test"][:], queries[[0, 3, 4, 5]])
+        for key in ("pred_mask", "neighbors"):
+            np.testing.assert_array_equal(single[key][:2], mixed[key][:][[0, 3]])
+        np.testing.assert_array_equal(
+            single["pred_mask"][2:],
+            [[False, True, True, False, False], [False, False, False, False, True]],
+        )
+        np.testing.assert_array_equal(single["neighbors"][2:, :2], [[2, 1], [4, -1]])
+        np.testing.assert_array_equal(single["neighbors"][2:, 2:], -np.ones((2, 8)))
         np.testing.assert_array_equal(single["train"][:], mixed["train"][:])
         np.testing.assert_allclose(np.linalg.norm(mixed["train"][:], axis=1), 1)
         self.assertFalse((self.root / ".normalized.f32").exists())
+
+    def test_rejects_insufficient_single_tag_queries(self):
+        with self.assertRaisesRegex(ValueError, "fewer than 6 single-tag queries"):
+            prep.write_stores(self.raw, self.root, **{**self.kwargs, "trace": 6})
 
     def test_verified_local_sources_and_idempotent_rerun(self):
         out = self.root / "data"
@@ -89,7 +106,6 @@ class PrepareYfccTest(unittest.TestCase):
                 DOCS=5,
                 DIM=2,
                 TRACE=4,
-                SINGLE=2,
             ),
             patch.object(
                 prep,

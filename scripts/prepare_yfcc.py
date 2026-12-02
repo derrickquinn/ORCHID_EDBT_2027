@@ -27,9 +27,10 @@ CHECKSUMS = {
     QUERY_META: "174f0e04871223f8273b9516aff7a422c91ffb01c98d573c6746cf9718c70884",
 }
 STORES = ("yfcc10m.zarr", "yfcc10m_single.zarr")
-RECIPE = {"version": 1, "source_sha256": CHECKSUMS}
+RECIPE = {"version": 2, "source_sha256": CHECKSUMS}
 MANIFEST = "yfcc-preparation.json"
-DOCS, DIM, POOL, TRACE, SINGLE, K = 10_000_000, 192, 100_000, 10_000, 6_205, 10
+DOCS, DIM, POOL, K = 10_000_000, 192, 100_000, 10
+TRACE = 1_024 + 10_000  # Reserved fitting/validation rows, then held-out test rows.
 DOC_BLOCK, QUERY_BLOCK, SCORE_BLOCK = 156_250, 32, 32_768
 
 
@@ -175,18 +176,19 @@ def create(group, name, shape, chunks, dtype, fill_value=0):
 def write_query_arrays(
     group,
     rows,
-    queries,
+    raw_queries,
     offsets,
     terms,
     tag_index,
     base,
-    known_neighbors=None,
+    prefix_neighbors=None,
 ):
+    queries = normalize(raw_queries[rows])
     n, d = len(rows), queries.shape[1]
     test = create(group, "test", (n, d), (1024, d), "float32")
     mask = create(group, "pred_mask", (n, len(base)), (QUERY_BLOCK, DOC_BLOCK), "bool")
     neighbors = create(group, "neighbors", (n, K), (1024, K), "int64", -1)
-    test[:] = queries[rows]
+    test[:] = queries
     all_neighbors = np.full((n, K), -1, dtype=np.int64)
     for start in range(0, n, QUERY_BLOCK):
         stop = min(start + QUERY_BLOCK, n)
@@ -194,10 +196,10 @@ def write_query_arrays(
         for i, row in enumerate(rows[start:stop]):
             ids = matching_ids(terms[offsets[row] : offsets[row + 1]], tag_index)
             stripe[i, ids] = True
-            if known_neighbors is None:
-                all_neighbors[start + i] = exact_topk(base, queries[row], ids)
+            if prefix_neighbors is not None and row < len(prefix_neighbors):
+                all_neighbors[start + i] = prefix_neighbors[row]
             else:
-                all_neighbors[start + i] = known_neighbors[row]
+                all_neighbors[start + i] = exact_topk(base, queries[start + i], ids)
         mask[start:stop] = stripe
         if start % (QUERY_BLOCK * 16) == 0:
             print(f"{Path(group.store.root).name}: {stop}/{n} queries", flush=True)
@@ -213,7 +215,6 @@ def write_stores(
     dim=DIM,
     pool=POOL,
     trace=TRACE,
-    single_count=SINGLE,
 ) -> None:
     raw_base = vectors(raw / BASE, (docs, dim))
     raw_query = vectors(raw / QUERY, (pool, dim))
@@ -221,17 +222,16 @@ def write_stores(
     query_tags, offsets, terms = sparse_rows(raw / QUERY_META, pool)
     if tags != query_tags or not 0 < trace <= pool:
         raise ValueError("Inconsistent metadata vocabularies or query window")
-    counts = np.diff(offsets[: trace + 1])
-    single = np.flatnonzero(counts == 1)
-    if not len(single) or len(single) != single_count or np.any(counts == 0):
-        raise ValueError(
-            "Unexpected query mix; refusing to change the reference workload"
-        )
-    requested = np.unique(terms[: offsets[trace]])
+    counts = np.diff(offsets)
+    single = np.flatnonzero(counts == 1)[:trace]
+    if len(single) < trace:
+        raise ValueError(f"YFCC query pool has fewer than {trace} single-tag queries")
+    if np.any(counts[:trace] == 0):
+        raise ValueError("Unexpected empty YFCC query predicate")
+    requested = np.union1d(terms[: offsets[trace]], terms[offsets[single]])
     if np.any((requested < 0) | (requested >= tags)):
         raise ValueError("Out-of-range query tag")
     tag_index = postings(doc_offsets, doc_terms, requested, tags)
-    queries = normalize(raw_query[:trace])
     groups = [
         zarr.open_group(staging / name, mode="w", zarr_format=3) for name in STORES
     ]
@@ -252,23 +252,23 @@ def write_stores(
         f"Prepared {docs:,} base vectors; evaluating filtered ground truth", flush=True
     )
     truth = write_query_arrays(
-        groups[0], np.arange(trace), queries, offsets, terms, tag_index, base
+        groups[0], np.arange(trace), raw_query, offsets, terms, tag_index, base
     )
     write_query_arrays(
-        groups[1], single, queries, offsets, terms, tag_index, base, truth
+        groups[1], single, raw_query, offsets, terms, tag_index, base, truth
     )
     del base
     scratch.unlink()
 
 
 def validate_stores(directory: Path) -> None:
-    for name, count in zip(STORES, (TRACE, SINGLE)):
+    for name in STORES:
         group = zarr.open_group(directory / name, mode="r")
         for key, shape, dtype in (
             ("train", (DOCS, DIM), "float32"),
-            ("test", (count, DIM), "float32"),
-            ("pred_mask", (count, DOCS), "bool"),
-            ("neighbors", (count, K), "int64"),
+            ("test", (TRACE, DIM), "float32"),
+            ("pred_mask", (TRACE, DOCS), "bool"),
+            ("neighbors", (TRACE, K), "int64"),
         ):
             if (
                 key not in group
